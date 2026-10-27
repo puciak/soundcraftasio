@@ -1,0 +1,33 @@
+name: Build SoundCraft with ASIO
+
+on: [push, pull_request]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Build with ASIO feature
+        # Projekt używa Cargo workspace, więc włączamy feature 'asio' dla pakietu aplikacji
+        run: cargo build --release --features asio
+
+      - name: Prepare artifact folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging
+          # Ścieżka do skompilowanego pliku .exe w workspace w katalogu target/release
+          Copy-Item "target\release\soundcraft.exe" -Destination staging\
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundcraft-windows-asio
+          path: staging/
