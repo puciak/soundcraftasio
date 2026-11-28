@@ -22,7 +22,14 @@
 //! through handles taken from each instance before it leaves ([`Player::open_editor`]).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// Whether playback goes round `range` as a loop: a range of 64 frames or less is too short,
+/// and is played once.
+pub fn loops(range: Range) -> bool {
+    range.len() > 64
+}
+
 pub mod devices;
+pub mod midi;
 pub mod record;
 
 pub use devices::AudioConfig;
@@ -55,7 +62,7 @@ use callback::{STALL, copy_meter_snapshot};
 use callback::{guarded_block, stalled};
 #[cfg(test)]
 use stream::pick_output_config;
-use stream::{Opened, build_output, first_started, open_device, start_stream};
+use stream::{Opened, build_output, first_started, open_device, running_buffer, start_stream};
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
 /// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
@@ -118,7 +125,10 @@ enum Cmd {
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
     Input(Arc<record::InputRing>),
-    Recording(bool),
+    Midi(Arc<midi::MidiFeed>),
+    /// Recording on or off. Switching it off carries the number of the pass that ends
+    /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
+    Recording(bool, u64),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -168,6 +178,10 @@ pub struct Player {
     pub device_channels: u16,
     /// The device buffer in frames when one was chosen (`None`: the device default).
     pub device_buffer: Option<u32>,
+    /// The buffer range the output device's driver reports, when it reports one.
+    pub device_buffer_range: Option<(u32, u32)>,
+    /// The buffer the open output stream reports it runs at (`None` when it reports none).
+    pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
 }
@@ -224,7 +238,7 @@ impl Player {
             Mutex::new(side)
         };
         match open_device(want, want_ch, cfg) {
-            Ok((device, config, format, name)) => {
+            Ok((device, config, format, name, buffer_range)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
@@ -256,9 +270,11 @@ impl Player {
                             cpal::BufferSize::Fixed(n) => Some(n),
                             cpal::BufferSize::Default => None,
                         };
+                        let running = running_buffer(&stream);
                         log::info!(
-                            "audio device: {name} @ {rate} Hz, {channels} ch, {format}, buffer {}",
-                            buffer.map_or("default".to_string(), |n| n.to_string())
+                            "audio device: {name} @ {rate} Hz, {channels} ch, {format}, buffer {}{}",
+                            buffer.map_or("default".to_string(), |n| n.to_string()),
+                            running.map_or(String::new(), |n| format!(" (runs at {n})"))
                         );
                         Player {
                             shared,
@@ -272,6 +288,8 @@ impl Player {
                             device_rate: rate,
                             device_channels: config.channels,
                             device_buffer: buffer,
+                            device_buffer_range: buffer_range,
+                            device_buffer_running: running,
                             silent: false,
                         }
                     }
@@ -349,6 +367,8 @@ impl Player {
             device_rate: rate,
             device_channels: 0,
             device_buffer: None,
+            device_buffer_range: None,
+            device_buffer_running: None,
             silent: true,
         }
     }
@@ -372,6 +392,8 @@ impl Player {
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
             device_buffer: None,
+            device_buffer_range: None,
+            device_buffer_running: None,
             silent: true,
         }
     }
@@ -476,8 +498,20 @@ impl Player {
         let _ = self.tx.send(Cmd::Input(ring));
     }
 
+    /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
+    pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
+        let _ = self.tx.send(Cmd::Midi(feed));
+    }
+
     pub fn set_recording(&self, on: bool) {
-        let _ = self.tx.send(Cmd::Recording(on));
+        let _ = self.tx.send(Cmd::Recording(on, 0));
+    }
+
+    /// Switch recording off at the end of record pass `pass` ([`midi::MidiFeed::end_pass`]). The
+    /// audio thread answers on the feed once the MIDI played up to here is written down
+    /// ([`midi::MidiFeed::captured`]).
+    pub fn end_recording(&self, pass: u64) {
+        let _ = self.tx.send(Cmd::Recording(false, pass));
     }
 
     pub fn stop(&self) {
